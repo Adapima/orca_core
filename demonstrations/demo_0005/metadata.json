@@ -1,0 +1,13 @@
+{
+  "demo_id": 5,
+  "timestamp_start": 1765466151.9582794,
+  "timestamp_end": 1765466155.8400915,
+  "num_frames": 47,
+  "success": true,
+  "notes": "Manual save",
+  "fps": 12.108057430823244,
+  "duration": 3.8817126750946045,
+  "date": "2025-12-11T16:15:51.958279",
+  "avg_diameter": 32.78363800048828,
+  "avg_avg_dist": 0.12879285216331482
+}

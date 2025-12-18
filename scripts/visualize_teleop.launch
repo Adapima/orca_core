@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- Arguments -->
+    <arg name="model_path" default="orca_core/models/orcahand_v1_right"/>
+    <arg name="urdf_path" default="$(find orcahand_description)/models/urdf/orcahand_right.urdf"/>
+
+    <!-- Robot description for visualization -->
+    <param name="robot_description" textfile="$(arg urdf_path)"/>
+    
+    <!-- Robot state publisher to transform joint states to TF -->
+    <node name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher">
+        <remap from="/joint_states" to="/retargeter/joint_commands"/>
+    </node>
+    
+    <!-- MANO points visualizer -->
+    <node name="mano_point_visualizer" pkg="orca_viz" type="visualize_mano_node.py" output="screen">
+        <param name="source" value="mediapipe"/>
+    </node>
+    
+    <!-- RViz -->
+    <node name="rviz" pkg="rviz" type="rviz" args="-d $(find orcahand_description)/rviz/ros1.rviz" output="screen"/>
+
+</launch>

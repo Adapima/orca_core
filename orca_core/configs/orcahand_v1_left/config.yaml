@@ -1,7 +1,7 @@
 port: /dev/cu.usbserial-FTAAMLDU
 version: 0.2.1
 baudrate: 3000000
-max_current: 400
+# max_current: 300
 type: right
 control_mode: current_based_position
 motor_ids:
@@ -22,6 +22,45 @@ motor_ids:
 - 15
 - 16
 - 17
+# Per-motor max current (in order of motor_ids)
+max_current: 
+  1: 800   # thumb_pip
+  2: 970   # thumb_dip
+  3: 400   # thumb_abd
+  4: 300   # thumb_mcp
+  5: 500   # ring_abd
+  6: 500   # ring_pip
+  7: 300   # ring_mcp
+  8: 300   # middle_mcp
+  9: 500   # middle_pip
+  10: 300  # pinky_mcp
+  11: 500  # pinky_pip
+  12: 300  # pinky_abd
+  13: 300  # middle_abd
+  14: 300  # index_abd
+  15: 300  # index_mcp
+  16: 500  # index_pip
+  17: 100  # wrist (lower current)
+
+# Per-motor calibration current (must be <= max_current for each motor)
+calib_current:
+  1: 790
+  2: 950
+  3: 350
+  4: 290
+  5: 490
+  6: 400
+  7: 290
+  8: 290
+  9: 400
+  10: 290
+  11: 400
+  12: 290
+  13: 290
+  14: 290
+  15: 290
+  16: 350
+  17: 80  
 joint_ids:
 - thumb_mcp
 - thumb_abd
@@ -63,8 +102,8 @@ joint_roms:
   - -50
   - 50
   thumb_abd:
-  - -20
-  - 42
+  - 0 # default -20 -> 42
+  - 72
   thumb_pip:
   - -12
   - 108
@@ -72,11 +111,11 @@ joint_roms:
   - -20
   - 112
   index_abd:
-  - -37
-  - 37
+  - 30 # default -37->37
+  - 77
   index_mcp:
-  - -20
-  - 95
+  - 0 # default -20
+  - 100 # default 95
   index_pip:
   - -20
   - 108
@@ -115,7 +154,7 @@ neutral_position:
   thumb_abd: 43
   thumb_pip: 33
   thumb_dip: 19
-  index_abd: 25
+  index_abd: 35 # default 25
   index_mcp: 0
   index_pip: 0
   middle_abd: -2
@@ -128,11 +167,30 @@ neutral_position:
   pinky_mcp: 1
   pinky_pip: 0
   wrist: 0
-calib_current: 350
+offsets:
+  thumb_mcp: 0
+  thumb_abd: 0
+  thumb_pip: 0
+  thumb_dip: 0
+  index_abd: 30     # Positive offset moves finger away from middle finger
+  index_mcp: 0
+  index_pip: 0
+  middle_abd: 0
+  middle_mcp: 0
+  middle_pip: 0
+  ring_abd: 0
+  ring_mcp: 0
+  ring_pip: 0
+  pinky_abd: 0
+  pinky_mcp: 0
+  pinky_pip: 0
+  wrist: 0
+# calib_current: 290
 calib_step_size: 0.1
 calib_step_period: 0.001
-calib_num_stable: 10
-calib_threshold: 0.01
+calib_num_stable: 15
+# calib_threshold: 0.01
+calib_threshold: 0.002
 calib_sequence:
 - step: 1
   joints:
@@ -146,3 +204,4 @@ calib_sequence:
 - step: 4
   joints:
     thumb_abd: extend
+

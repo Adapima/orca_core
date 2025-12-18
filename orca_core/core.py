@@ -159,13 +159,20 @@ class OrcaHand:
         with self._motor_lock:
             self._dxl_client.set_torque_enabled(motor_ids, False)
     
-    def set_max_current(self, current: Union[float, List[float]]):
+    def set_max_current(self, current: Union[float, List[float], dict]):
         """Set the maximum current for the motors.
         
         Args:
-            current (int or list): If list, it should be the maximum current for each motor, otherwise it will be the same for all motors.
+            current (int, list, or dict): If dict, {motor_id: current_value}.
+                                         If list, it should be the maximum current for each motor in order of motor_ids.
+                                         If scalar, the same current for all motors.
         """
-        if isinstance(current, list):
+        if isinstance(current, dict):
+            # Convert dict to list in motor_ids order
+            current_list = [current.get(motor_id, 300) for motor_id in self.motor_ids]
+            with self._motor_lock:
+                self._dxl_client.write_desired_current(self.motor_ids, current_list)
+        elif isinstance(current, list):
             if len(current) != len(self.motor_ids):
                 raise ValueError("Number of currents do not match the number of motors.")
             with self._motor_lock:
@@ -774,9 +781,25 @@ class OrcaHand:
         if self.control_mode not in ['current_position', 'current_velocity', 'position', 'multi_turn_position', 'current_based_position']:
             raise ValueError("Invalid control mode.")
         
-        if self.max_current < self.calib_current:
-            raise ValueError("Max current should be greater than the calibration current.")
-                
+        # Handle dict/list comparison for max_current vs calib_current
+        if isinstance(self.max_current, dict) and isinstance(self.calib_current, dict):
+            for motor_id in self.motor_ids:
+                max_curr = self.max_current.get(motor_id, 300)
+                calib_curr = self.calib_current.get(motor_id, 200)
+                if max_curr < calib_curr:
+                    raise ValueError(f"Max current ({max_curr}) should be greater than calibration current ({calib_curr}) for motor {motor_id}.")
+        elif isinstance(self.max_current, list) and isinstance(self.calib_current, list):
+            if len(self.max_current) != len(self.calib_current):
+                raise ValueError("Max current and calibration current lists must have the same length.")
+            for i, (max_curr, calib_curr) in enumerate(zip(self.max_current, self.calib_current)):
+                if max_curr < calib_curr:
+                    raise ValueError(f"Max current ({max_curr}) should be greater than calibration current ({calib_curr}) at index {i} (motor {self.motor_ids[i]}).")
+        elif isinstance(self.max_current, (int, float)) and isinstance(self.calib_current, (int, float)):
+            if self.max_current < self.calib_current:
+                raise ValueError("Max current should be greater than the calibration current.")
+        else:
+            raise ValueError("max_current and calib_current must both be scalars, both be lists, or both be dicts.")
+            
         for joint, motor_id in self.joint_to_motor_map.items():
             if joint not in self.joint_ids:
                 raise ValueError(f"Joint {joint} is not defined.")
