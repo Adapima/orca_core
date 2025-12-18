@@ -72,7 +72,7 @@ joint_to_motor_map:
   pinky_pip: -11
 
 joint_roms:
-  wrist: [-10, 10] # base -20 -> 60
+  wrist: [-5, 5] # base -20 -> 60
   thumb_mcp: [-45, 45]
   thumb_abd: [-18, 55]
   thumb_pip: [-55, 107]

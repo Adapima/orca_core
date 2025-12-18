@@ -103,7 +103,7 @@ class TeleopController:
     def __init__(self, model_path: str, urdf_path: str, callback=None, publish_ros=False):
         if not TELEOP_AVAILABLE:
             raise ImportError("Teleop packages are not available")
-        
+
         self.model_path = model_path
         self.urdf_path = urdf_path
         self.callback = callback
@@ -111,7 +111,7 @@ class TeleopController:
         self.latest_landmarks = None
         self.latest_mano_points = None
         self.latest_joint_angles = None
-        
+
         # Initialize ROS publishers if enabled
         self.mano_pub = None
         self.joint_pub = None
@@ -125,51 +125,86 @@ class TeleopController:
             except Exception as e:
                 logging.warning(f"Failed to initialize ROS publishers: {e}")
                 self.publish_ros = False
-        
+
         # Initialize retargeter
         self.retargeter = Retargeter(model_path, urdf_path, source="mediapipe")
         logging.info("✓ Retargeter initialized")
-        
+
         # Initialize MediaPipe ingress with callback
         self.ingress = MediaPipeIngress(model_path, callback=self._process_landmarks)
         logging.info("✓ MediaPipe ingress initialized")
+
+        # Background retargeting worker to prevent blocking
+        self._landmark_queue = Queue(maxsize=2)  # Small queue, drop old frames
+        self._retarget_thread_active = threading.Event()
+        self._retarget_thread = None
+        self._start_retarget_worker()
+
+        # Throttle display to reduce main loop blocking
+        self._last_display_time = 0
+        self._display_interval = 0.05  # Display at max ~20 FPS
     
     def _process_landmarks(self, landmarks: np.ndarray):
-        """Process MediaPipe landmarks through retargeter"""
+        """Process MediaPipe landmarks - just enqueue, don't block"""
         self.latest_landmarks = landmarks
+        # Non-blocking enqueue - if queue full, drop oldest
         try:
-            angles = self.retargeter.retarget({"hand_landmarks": landmarks})
-            self.latest_joint_angles = angles
-            self.latest_mano_points = self.retargeter.mano_points
-            
-            # Log first few retargeting outputs to verify it's working
-            if not hasattr(self, '_retarget_count'):
-                self._retarget_count = 0
-            self._retarget_count += 1
-            if self._retarget_count <= 5:
-                logging.info(f"Retargeter output #{self._retarget_count}: {len(angles)} joints, sample: {list(angles.items())[:3]}")
-            
-            # Publish to ROS if enabled
-            if self.publish_ros and self.mano_pub and self.joint_pub:
+            self._landmark_queue.put_nowait(landmarks.copy())
+        except:
+            # Queue full - clear it and add new one
+            try:
+                self._landmark_queue.get_nowait()
+                self._landmark_queue.put_nowait(landmarks.copy())
+            except:
+                pass
+    
+    def _start_retarget_worker(self):
+        """Start background thread for retargeting computation"""
+        def retarget_worker():
+            retarget_count = 0
+            while self._retarget_thread_active.is_set():
                 try:
-                    # Publish MANO points
-                    mano_msg = Float32MultiArray()
-                    mano_msg.data = self.latest_mano_points.flatten().tolist()
-                    self.mano_pub.publish(mano_msg)
-                    
-                    # Publish joint states
-                    joint_msg = JointState()
-                    joint_msg.header.stamp = rospy.Time.now() if ROS_AVAILABLE else None
-                    joint_msg.name = list(angles.keys())
-                    joint_msg.position = [np.deg2rad(v) for v in angles.values()]
-                    self.joint_pub.publish(joint_msg)
+                    # Get landmarks with timeout
+                    landmarks = self._landmark_queue.get(timeout=0.1)
+
+                    # Do heavy retargeting computation in background
+                    angles = self.retargeter.retarget({"hand_landmarks": landmarks})
+                    self.latest_joint_angles = angles
+                    self.latest_mano_points = self.retargeter.mano_points
+
+                    # Log first few
+                    retarget_count += 1
+                    if retarget_count <= 5:
+                        logging.info(f"Retargeter output #{retarget_count}: {len(angles)} joints, sample: {list(angles.items())[:3]}")
+
+                    # Publish to ROS if enabled
+                    if self.publish_ros and self.mano_pub and self.joint_pub:
+                        try:
+                            mano_msg = Float32MultiArray()
+                            mano_msg.data = self.latest_mano_points.flatten().tolist()
+                            self.mano_pub.publish(mano_msg)
+
+                            joint_msg = JointState()
+                            joint_msg.header.stamp = rospy.Time.now() if ROS_AVAILABLE else None
+                            joint_msg.name = list(angles.keys())
+                            joint_msg.position = [np.deg2rad(v) for v in angles.values()]
+                            self.joint_pub.publish(joint_msg)
+                        except Exception as e:
+                            logging.debug(f"ROS publish failed: {e}")
+
+                    # Call user callback
+                    if self.callback:
+                        self.callback(angles, self.latest_mano_points)
+
                 except Exception as e:
-                    logging.debug(f"ROS publish failed: {e}")
-            
-            if self.callback:
-                self.callback(angles, self.latest_mano_points)
-        except Exception as e:
-            logging.error(f"Retargeting failed: {e}")
+                    if not isinstance(e, Exception) or 'Empty' not in str(type(e)):
+                        logging.error(f"Retargeting worker error: {e}")
+                    continue
+
+        self._retarget_thread_active.set()
+        self._retarget_thread = threading.Thread(target=retarget_worker, daemon=True, name="retarget_worker")
+        self._retarget_thread.start()
+        logging.info("✓ Retargeting worker thread started")
     
     def start(self):
         """Start MediaPipe processing"""
@@ -179,13 +214,54 @@ class TeleopController:
     def stop(self):
         """Stop MediaPipe processing"""
         self.ingress.stop()
-    
-    def display_frame(self):
-        """Display MediaPipe frame"""
-        self.ingress.display_frame()
-    
+
+    def display_frame(self) -> int:
+        """Display MediaPipe frame with throttling to reduce main loop blocking.
+
+        Returns:
+            int: Key pressed (from cv2.waitKey), or -1 if no key or frame skipped
+        """
+        current_time = time.time()
+        if current_time - self._last_display_time < self._display_interval:
+            return -1  # Skip this frame to maintain performance
+        self._last_display_time = current_time
+
+        # Display the frame and capture key press
+        with self.ingress.frame_lock:
+            if self.ingress.latest_frame is None:
+                return -1
+
+            frame = self.ingress.latest_frame.copy()
+
+            if self.ingress.latest_image_landmarks:
+                from mediapipe.framework.formats import landmark_pb2
+                import mediapipe as mp
+                proto = landmark_pb2.NormalizedLandmarkList()
+                for lm in self.ingress.latest_image_landmarks:
+                    new_lm = proto.landmark.add()
+                    new_lm.x, new_lm.y, new_lm.z = lm.x, lm.y, lm.z
+
+                if self.ingress.orientation_good:
+                    landmark_style = mp.solutions.drawing_styles.get_default_hand_landmarks_style()
+                    connection_style = mp.solutions.drawing_styles.get_default_hand_connections_style()
+                else:
+                    landmark_style = connection_style = mp.solutions.drawing_utils.DrawingSpec(
+                        color=(128, 128, 128), thickness=2, circle_radius=2)
+
+                mp.solutions.drawing_utils.draw_landmarks(
+                    frame, proto, mp.solutions.hands.HAND_CONNECTIONS,
+                    landmark_style, connection_style)
+
+            cv2.imshow('MediaPipe Hand Tracking', frame)
+            return cv2.waitKey(1) & 0xFF
+
     def cleanup(self):
         """Cleanup resources"""
+        # Stop retargeting worker
+        if self._retarget_thread and self._retarget_thread.is_alive():
+            self._retarget_thread_active.clear()
+            self._retarget_thread.join(timeout=1.0)
+
         self.ingress.cleanup()
         logging.info("✓ MediaPipe teleop cleaned up")
     
@@ -622,126 +698,6 @@ def robot_control_worker(command_queue, position_queue, stop_event, ready_event,
             pass
 
 
-def evaluate_seed_candidates(avg_depth_m, edges, fx, fy, cx, cy, num_candidates=3, 
-                             weight_distance=0.6, weight_count=0.4):
-    """
-    Evaluate multiple seed candidates and return the best one based on weighted scoring.
-    
-    Args:
-        avg_depth_m: Depth image in meters
-        edges: Edge map (boolean)
-        fx, fy, cx, cy: Camera intrinsics
-        num_candidates: Number of seeds to evaluate
-        weight_distance: Weight for distance score (closer is better)
-        weight_count: Weight for point count score (more points is better)
-    
-    Returns:
-        best_seed: (row, col) of best seed
-        best_object_pts: Point cloud of best object
-        best_pixels_to_pts_map: Pixel to point mapping
-        best_score: Score of best candidate
-    """
-    # Build point cloud and mapping
-    pts, mapping = build_pointcloud_from_depth(avg_depth_m, fx, fy, cx, cy)
-    
-    if len(pts) == 0:
-        return None, None, None, None
-    
-    # Valid mask for seed selection
-    valid_mask = (avg_depth_m > 0) & (~edges) & (~np.isinf(avg_depth_m))
-    
-    if not np.any(valid_mask):
-        return None, None, None, None
-    
-    # Get sorted candidate seeds (closest valid points)
-    masked_depth = np.where(valid_mask, avg_depth_m, np.inf)
-    flat_indices = np.argsort(masked_depth.ravel())
-    
-    candidates = []
-    used_pixels = set()
-    
-    # Extract candidate seeds
-    for flat_idx in flat_indices[:num_candidates * 10]:  # Check more to ensure we get valid candidates
-        seed_idx = np.unravel_index(flat_idx, avg_depth_m.shape)
-        
-        # Skip if too close to already used pixels (avoid overlap)
-        if any(abs(seed_idx[0] - ur) < 10 and abs(seed_idx[1] - uc) < 10 
-               for ur, uc in used_pixels):
-            continue
-        
-        # Region grow from this seed
-        pixels = region_grow_until_edge(avg_depth_m, edges, seed_idx[0], seed_idx[1])
-        
-        if len(pixels) < 20:  # Skip small regions
-            continue
-        
-        # Convert to 3D points
-        object_pts = []
-        pixels_to_pts_map = {}
-        for (r, c) in pixels:
-            if (r, c) in mapping:
-                pixels_to_pts_map[len(object_pts)] = (r, c)
-                object_pts.append(mapping[(r, c)])
-        
-        if len(object_pts) < 20:
-            continue
-        
-        object_pts = np.array(object_pts, dtype=np.float32)
-        
-        # Calculate metrics
-        object_distances = np.sqrt(np.sum(object_pts**2, axis=1))
-        avg_distance = np.mean(object_distances)
-        point_count = len(object_pts)
-        
-        # Store candidate
-        candidates.append({
-            'seed': seed_idx,
-            'object_pts': object_pts,
-            'pixels_to_pts_map': pixels_to_pts_map,
-            'avg_distance': avg_distance,
-            'point_count': point_count,
-            'pixels': pixels
-        })
-        
-        # Mark pixels as used
-        used_pixels.update(pixels)
-        
-        if len(candidates) >= num_candidates:
-            break
-    
-    if not candidates:
-        return None, None, None, None
-    
-    # Normalize and score candidates
-    max_count = max(c['point_count'] for c in candidates)
-    min_distance = min(c['avg_distance'] for c in candidates)
-    
-    best_candidate = None
-    best_score = -np.inf
-    
-    for candidate in candidates:
-        # Normalize metrics (0-1 range)
-        count_score = candidate['point_count'] / max_count
-        # Invert distance (closer is better)
-        distance_score = min_distance / candidate['avg_distance'] if candidate['avg_distance'] > 0 else 0
-        
-        # Weighted score
-        score = weight_distance * distance_score + weight_count * count_score
-        candidate['score'] = score
-        
-        if score > best_score:
-            best_score = score
-            best_candidate = candidate
-    
-    if best_candidate:
-        return (best_candidate['seed'], 
-                best_candidate['object_pts'], 
-                best_candidate['pixels_to_pts_map'],
-                best_score)
-    
-    return None, None, None, None
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', default='/dev/ttyUSB0')
@@ -768,6 +724,8 @@ def main():
     # Optional: allow depth rotation per-frame; keep visualization sizing simple
     parser.add_argument('--depth-rotation', type=int, default=0, choices=[0,90,180,270],
                         help='Rotate depth image (0/90/180/270 degrees clockwise) and adjust fx,fy,cx,cy')
+    parser.add_argument('--auto-distance-threshold', type=float, default=0.175,
+                        help='Distance threshold in meters for auto-recording (default: 0.175m)')
     
     args = parser.parse_args()
     # Defaults for visualization window size (keep this script simple)
@@ -893,11 +851,11 @@ def main():
         logging.info("RECORDING MODE ENABLED")
         logging.info("=" * 60)
         logging.info("Controls:")
-        logging.info("  'p' - Enable auto-recording (starts when avg_distance < 0.175m)")
+        logging.info("  'p' - Enable auto-recording mode (starts when object < threshold)")
         logging.info("  'm' - Switch to manual recording mode")
-        logging.info("  'd' - Start recording demonstration (manual mode)")
-        logging.info("  'a' - Stop and auto-save recording")
-        logging.info("  's' - Request to delete last demonstration")
+        logging.info("  'd' - Start recording (manual mode only)")
+        logging.info("  'a' - Stop and save recording")
+        logging.info("  's' - Request deletion of last demo")
         logging.info("  'e' - Confirm deletion (after 's')")
         logging.info("  'w' - Cancel deletion (after 's')")
         if args.teleop:
@@ -908,14 +866,23 @@ def main():
     if args.send_at and args.control_port:
         send_at_commands(args.control_port, [b'AT+FPS=19\r', b'AT+DISP=2\r'], baud=args.baud)
 
-    # Deletion confirmation state
-    deletion_pending = False
-    demo_to_delete = None
+    # Key press debouncing
+    last_key_press = {}
+    KEY_DEBOUNCE_TIME = 0.2  # 200ms debounce to prevent double-presses
     
-    # Auto-recording state
-    auto_mode = False
-    auto_distance_threshold = 0.175  # meters
-    
+    def is_key_pressed(key_char):
+        """Check if enough time has passed since last press of this key"""
+        current_time = time.time()
+        if key_char not in last_key_press:
+            last_key_press[key_char] = current_time
+            return True
+        
+        time_since_last = current_time - last_key_press[key_char]
+        if time_since_last >= KEY_DEBOUNCE_TIME:
+            last_key_press[key_char] = current_time
+            return True
+        return False
+
     # Keep base intrinsics so we can compute rotated intrinsics per-frame without mutating args
     base_fx = args.fx
     base_fy = args.fy
@@ -979,6 +946,14 @@ def main():
     frame_capture_dir = "/home/pierre/A010/debug_frames"
     os.makedirs(frame_capture_dir, exist_ok=True)
     logging.info(f"Frame capture enabled: Press 'c' to capture debug data to {frame_capture_dir}")
+    
+    # Auto-recording state
+    auto_mode = False  # False = manual mode, True = auto mode
+    auto_distance_threshold = args.auto_distance_threshold
+    
+    # Deletion confirmation state
+    deletion_pending = False
+    demo_to_delete = None
     
     # Key press debouncing
     last_key_time = {}
@@ -1085,9 +1060,12 @@ def main():
                 # Step 1: Build point cloud
                 pts, mapping = build_pointcloud_from_depth(avg_depth_m, fx, fy, cx, cy)
                 
+                # if args.debug:
+                    # logging.info(f"Step 1: Built point cloud with {len(pts)} points")
+                
                 if len(pts) == 0:
                     ts = time.time()
-                    print(f"{ts:.3f},,,,,,,AAAA")
+                    print(f"{ts:.3f},,,,,,,")
                     pixels = []
                     edges = None
                     continue
@@ -1095,30 +1073,55 @@ def main():
                 # Step 2: Edge detection
                 edges = sobel_edges_from_depth(avg_depth_m, edge_threshold=0.06)
                 
-                # Step 3-4: Multi-seed evaluation (replaces old seed + region grow)
-                seed_result = evaluate_seed_candidates(
-                    avg_depth_m, edges, fx, fy, cx, cy,
-                    num_candidates=4,  # Evaluate top 3 closest points
-                    weight_distance=0.2,  # 20% weight on closeness
-                    weight_count=0.8      # 80% weight on point count
-                )
+                if args.debug:
+                    edge_count = np.sum(edges)
+                    # logging.info(f"Step 2: Edge detection found {edge_count} edge pixels")
                 
-                if seed_result[0] is None:
+                # Step 3: Find seed point
+                valid_mask = (avg_depth_m > 0) & (~edges) & (~np.isinf(avg_depth_m))
+                
+                if args.debug:
+                    valid_count = np.sum(valid_mask)
+                    # logging.info(f"Step 3: Valid mask has {valid_count} valid pixels")
+                
+                if not np.any(valid_mask):
                     ts = time.time()
-                    print(f"{ts:.3f},,,,,,,MULTI_SEED_FAILED")
+                    print(f"{ts:.3f},,,,,,,")
                     pixels = []
                     continue
                 
-                seed_idx, object_pts, pixels_to_pts_map, seed_score = seed_result
+                masked_depth = np.where(valid_mask, avg_depth_m, np.inf)
+                seed_idx = np.unravel_index(np.argmin(masked_depth), avg_depth_m.shape)
                 
                 if args.debug:
-                    logging.info(f"Multi-seed: Selected seed at {seed_idx} with score={seed_score:.3f}")
+                    min_depth = avg_depth_m[seed_idx]
+                    # logging.info(f"Step 3: Seed point at {seed_idx}, depth={min_depth:.4f}m")
+                
+                # Step 4: Region growing
+                pixels = region_grow_until_edge(avg_depth_m, edges, seed_idx[0], seed_idx[1])
+                
+                # if args.debug:
+                    # logging.info(f"Step 4: Region growing found {len(pixels)} pixels")
+                
+                if len(pixels) == 0:
+                    ts = time.time()
+                    print(f"{ts:.3f},,,,,,,")
+                    continue
+                
+                # Step 5: Convert to 3D points
+                object_pts = []
+                pixels_to_pts_map = {}
+                for (r, c) in pixels:
+                    if (r, c) in mapping:
+                        pixels_to_pts_map[len(object_pts)] = (r, c)
+                        object_pts.append(mapping[(r, c)])
                 
                 if len(object_pts) < 50:
                     ts = time.time()
-                    print(f"{ts:.3f},,,,,,,DDDD")
+                    print(f"{ts:.3f},,,,,,,")
                     continue
                 
+                object_pts = np.array(object_pts, dtype=np.float32)
                 initial_count = len(object_pts)
                 
                 # DEBUG: Save frame
@@ -1269,9 +1272,6 @@ def main():
                 cxv, cyv, czv = center[0], center[1], center[2]
                 print(f"{ts:.3f},{center_raw},{center_m:.4f},{avg_distance:.4f},{final_count},{cxv:.4f},{cyv:.4f},{czv:.4f}")
                 
-                # Print live avg_distance to terminal
-                print(f">>> avg_distance = {avg_distance:.4f}m | pts={final_count} | mode={'AUTO' if auto_mode else 'MANUAL'}", flush=True)
-                
                 # Get latest joint positions from robot process
                 if robot_position_queue:
                     try:
@@ -1300,12 +1300,10 @@ def main():
                 
                 # ===== AUTO-RECORDING LOGIC =====
                 if recorder and auto_mode and not recorder.is_recording:
-                    # Check if object is close enough to start recording
+                    # Auto-start when object enters threshold
                     if avg_distance < auto_distance_threshold:
                         recorder.start_recording()
-                        logging.info(f"🔴🔴🔴🔴 AUTO-REC STARTED (avg_distance={avg_distance:.3f}m < {auto_distance_threshold}m)🔴🔴🔴🔴")
-                        auto_mode = False  # Disable auto mode after starting
-                        logging.info("Auto mode disabled - press 'p' to re-enable")
+                        logging.info(f"🔴 AUTO-REC STARTED (distance={avg_distance:.3f}m < {auto_distance_threshold}m)")
                 
                 # ===== RECORDING =====
                 if recorder and recorder.is_recording:
@@ -1351,20 +1349,24 @@ def main():
                         status_text = recorder.get_status_text()
                         status_color = (0, 0, 255) if recorder.is_recording else (255, 255, 255)
                         cv2.putText(vis_color, status_text, 
-                                   (1, vis_color.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 
+                                   (2, vis_color.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 
                                    0.4, status_color, 1)
                 except Exception as e:
                     if args.debug:
                         logging.exception('Error adding overlays')
-        
-            # Display teleop frame if enabled
+
+            # Display teleop frame (throttled internally to ~20 FPS to reduce blocking)
             if teleop_controller and teleop_mode:
                 try:
-                    teleop_controller.display_frame()
+                    teleop_key = teleop_controller.display_frame()
+                    if teleop_key == ord('q'):
+                        raise KeyboardInterrupt()
+                except KeyboardInterrupt:
+                    raise
                 except Exception as e:
                     if args.debug:
                         logging.exception('Teleop display error')
-            
+
             # Display visualization
             if args.show and vis_color is not None:
                 try:
@@ -1389,77 +1391,88 @@ def main():
                     if key == ord('q'):
                         raise KeyboardInterrupt()
                     elif key == ord('c'):
-                        capture_next_frame = True
-                        logging.info(">>> CAPTURE TRIGGERED")
+                        if is_key_pressed('c'):
+                            capture_next_frame = True
+                            logging.info(">>> CAPTURE TRIGGERED")
+                    
+                    # Mode switching (p/m)
                     elif key == ord('p') and recorder:
-                        # Enable auto-recording mode
-                        if not recorder.is_recording:
-                            auto_mode = True
-                            logging.info(f"✓ AUTO MODE ENABLED - will start recording when avg_distance < {auto_distance_threshold}m")
-                        else:
-                            logging.warning("Currently recording - stop first with 'a'")
-                    elif key == ord('m') and recorder:
-                        # Switch to manual mode
-                        if auto_mode:
-                            auto_mode = False
-                            logging.info("✓ Switched to MANUAL mode")
-                        else:
-                            logging.info("Already in MANUAL mode")
-                    elif key == ord('d') and recorder:
-                        # Start recording - only if NOT already recording and NOT in auto mode
-                        if recorder.is_recording:
-                            logging.warning("Already recording - press 'a' to stop")
-                        elif auto_mode:
-                            logging.warning("In AUTO mode - press 'm' to switch to manual first")
-                        else:
-                            recorder.start_recording()
-                            logging.info("⏺ Started recording...")
-                    elif key == ord('a') and recorder:
-                        # Stop and auto-save - only if currently recording
-                        if recorder.is_recording:
-                            recorder.save_demonstration(success=True, notes="Manual save")
-                            logging.info("⏹ Stopped and saved recording")
-                        else:
-                            logging.warning("Not recording - press 'd' to start (or 'p' for auto mode)")
-                    elif key == ord('s') and recorder:
-                        # Request to delete last demonstration
-                        if recorder.is_recording:
-                            logging.warning("Currently recording - stop first with 'a'")
-                        elif deletion_pending:
-                            logging.warning("Deletion already pending - press 'e' to confirm or 'w' to cancel")
-                        else:
-                            # Check if there's a demo to delete
-                            last_demo_id = recorder.next_demo_id - 1
-                            if last_demo_id >= 0:
-                                demo_dir = recorder.output_dir / f"demo_{last_demo_id:04d}"
-                                if demo_dir.exists():
-                                    deletion_pending = True
-                                    demo_to_delete = (last_demo_id, demo_dir)
-                                    logging.warning(f"⚠️  Delete demo_{last_demo_id:04d}? Press 'e' to confirm, 'w' to cancel")
-                                else:
-                                    logging.warning(f"No demo to delete (demo_{last_demo_id:04d} not found)")
+                        if is_key_pressed('p'):
+                            if not recorder.is_recording:
+                                auto_mode = True
+                                logging.info(f"✓ AUTO MODE ENABLED (threshold={auto_distance_threshold}m)")
                             else:
-                                logging.warning("No demonstrations to delete")
+                                logging.warning("Can't switch modes while recording")
+                    
+                    elif key == ord('m') and recorder:
+                        if is_key_pressed('m'):
+                            if auto_mode:
+                                auto_mode = False
+                                logging.info("✓ MANUAL MODE ENABLED")
+                            else:
+                                logging.info("Already in manual mode")
+                    
+                    # Manual recording (d=start, a=stop) - only in manual mode
+                    elif key == ord('d') and recorder:
+                        if is_key_pressed('d'):
+                            if auto_mode:
+                                logging.warning("'d' only works in manual mode - press 'm' first")
+                            elif recorder.is_recording:
+                                logging.warning("Already recording - press 'a' to stop")
+                            else:
+                                recorder.start_recording()
+                                logging.info("⏺ Started recording (manual)")
+                    
+                    elif key == ord('a') and recorder:
+                        if is_key_pressed('a'):
+                            if recorder.is_recording:
+                                recorder.save_demonstration(success=True, notes="Manual save")
+                                logging.info("⏹ Stopped and saved recording")
+                            else:
+                                logging.warning("Not recording - press 'd' to start (manual mode)")
+                    
+                    # Deletion workflow (s to request, e to confirm, w to cancel)
+                    elif key == ord('s') and recorder:
+                        if is_key_pressed('s'):
+                            if recorder.is_recording:
+                                logging.warning("Can't delete while recording - press 'a' to stop first")
+                            elif deletion_pending:
+                                logging.warning("Deletion already pending - press 'e' to confirm or 'w' to cancel")
+                            else:
+                                # Find last demo
+                                last_demo_id = recorder.next_demo_id - 1
+                                if last_demo_id >= 0:
+                                    demo_dir = recorder.output_dir / f"demo_{last_demo_id:04d}"
+                                    if demo_dir.exists():
+                                        deletion_pending = True
+                                        demo_to_delete = (last_demo_id, demo_dir)
+                                        logging.warning(f"⚠️  Delete demo_{last_demo_id:04d}? Press 'e' to confirm, 'w' to cancel")
+                                    else:
+                                        logging.warning(f"Demo_{last_demo_id:04d} not found")
+                                else:
+                                    logging.warning("No demonstrations to delete")
+                    
                     elif key == ord('e') and recorder:
-                        # Confirm deletion - only if deletion is pending
-                        if deletion_pending and demo_to_delete:
-                            import shutil
-                            last_demo_id, demo_dir = demo_to_delete
-                            shutil.rmtree(demo_dir)
-                            logging.info(f"🗑 Deleted demo_{last_demo_id:04d}")
-                            recorder.next_demo_id = last_demo_id  # Reuse this ID
-                            deletion_pending = False
-                            demo_to_delete = None
-                        else:
-                            logging.warning("No deletion pending - press 's' first")
+                        if is_key_pressed('e'):
+                            if deletion_pending and demo_to_delete:
+                                import shutil
+                                last_demo_id, demo_dir = demo_to_delete
+                                shutil.rmtree(demo_dir)
+                                logging.info(f"🗑 Deleted demo_{last_demo_id:04d}")
+                                recorder.next_demo_id = last_demo_id  # Reuse this ID
+                                deletion_pending = False
+                                demo_to_delete = None
+                            else:
+                                logging.warning("No deletion pending - press 's' first")
+                    
                     elif key == ord('w') and recorder:
-                        # Cancel deletion - only if deletion is pending
-                        if deletion_pending:
-                            logging.info("✓ Deletion cancelled")
-                            deletion_pending = False
-                            demo_to_delete = None
-                        else:
-                            logging.warning("No deletion pending - press 's' first")
+                        if is_key_pressed('w'):
+                            if deletion_pending:
+                                logging.info("✓ Deletion cancelled")
+                                deletion_pending = False
+                                demo_to_delete = None
+                            else:
+                                logging.warning("No deletion pending")
                     
                 except Exception as e:
                     if args.debug:
