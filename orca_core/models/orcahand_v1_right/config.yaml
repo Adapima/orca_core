@@ -30,25 +30,45 @@ max_current:
   16: 970  # thumb_dip
   17: 200  # thumb_mcp
 
+# max_current:
+#   1: 50   # wrist (lower current)
+#   2: 200   # index_pip
+#   3: 100   # index_mcp
+#   4: 100   # index_abd
+#   5: 100   # middle_abd
+#   6: 200   # ring_abd
+#   7: 100   # ring_mcp
+#   8: 200   # ring_pip
+#   9: 200   # middle_pip
+#   10: 100  # middle_mcp
+#   11: 200  # pinky_pip
+#   12: 100  # pinky_mcp
+#   13: 100  # pinky_abd
+#   14: 150  # thumb_abd
+#   15: 350  # thumb_pip
+#   16: 485  # thumb_dip
+#   17: 100  # thumb_mcp
+
+
 # Per-motor calibration current (must be <= max_current for each motor)
 calib_current:
   1: 80    # wrist
   2: 250   # index_pip
-  3: 190   # index_mcp
-  4: 190   # index_abd
-  5: 190   # middle_abd
-  6: 190   # ring_abd
-  7: 190   # ring_mcp
+  3: 190    # index_mcp
+  4: 190    # index_abd
+  5: 190    # middle_abd
+  6: 190    # ring_abd
+  7: 190    # ring_mcp
   8: 300   # ring_pip
   9: 300   # middle_pip
-  10: 190  # middle_mcp
+  10: 190   # middle_mcp
   11: 300  # pinky_pip
-  12: 190  # pinky_mcp
-  13: 190  # pinky_abd
-  14: 250  # thumb_abd
-  15: 690  # thumb_pip
-  16: 950  # thumb_dip
-  17: 190  # thumb_mcp
+  12: 190   # pinky_mcp
+  13: 190   # pinky_abd
+  14: 300  # thumb_abd
+  15: 700  # thumb_pip
+  16: 600  # thumb_dip
+  17: 200  # thumb_mcp
 joint_ids: [wrist, thumb_mcp, thumb_abd, thumb_pip, thumb_dip, index_abd, index_mcp, index_pip, middle_abd, middle_mcp, middle_pip, ring_abd, ring_mcp, ring_pip, pinky_abd, pinky_mcp, pinky_pip]
 
 # Which motor ID is physically connected to which joint
@@ -72,7 +92,7 @@ joint_to_motor_map:
   pinky_pip: -11
 
 joint_roms:
-  wrist: [-5, 5] # base -20 -> 60
+  wrist: [-2, 2] # base -20 -> 60
   thumb_mcp: [-45, 45]
   thumb_abd: [-18, 55]
   thumb_pip: [-55, 107]
@@ -91,8 +111,8 @@ joint_roms:
   pinky_pip: [-55, 107]
 
 neutral_position:
-  thumb_mcp: -13
-  thumb_abd: 50
+  thumb_mcp: -33
+  thumb_abd: 20
   thumb_pip: 33
   thumb_dip: 50
   index_abd: 35

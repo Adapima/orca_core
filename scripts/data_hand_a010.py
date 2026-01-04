@@ -724,8 +724,12 @@ def main():
     # Optional: allow depth rotation per-frame; keep visualization sizing simple
     parser.add_argument('--depth-rotation', type=int, default=0, choices=[0,90,180,270],
                         help='Rotate depth image (0/90/180/270 degrees clockwise) and adjust fx,fy,cx,cy')
-    parser.add_argument('--auto-distance-threshold', type=float, default=0.175,
-                        help='Distance threshold in meters for auto-recording (default: 0.175m)')
+    parser.add_argument('--auto-distance-threshold', type=float, default=0.195,
+                        help='Distance threshold in meters for auto-recording (default: 0.195m)')
+    parser.add_argument('--min-object-size-xy', type=float, default=0.040,
+                        help='Minimum object size in XY plane in meters (default: 0.04m = 4cm)')
+    parser.add_argument('--max-object-size-xy', type=float, default=0.25,
+                        help='Maximum object size in XY plane in meters (default: 0.25m = 25cm)')
     
     args = parser.parse_args()
     # Defaults for visualization window size (keep this script simple)
@@ -950,10 +954,17 @@ def main():
     # Auto-recording state
     auto_mode = False  # False = manual mode, True = auto mode
     auto_distance_threshold = args.auto_distance_threshold
-    
+
     # Deletion confirmation state
     deletion_pending = False
     demo_to_delete = None
+
+    # Object tracking state
+    tracked_centroid = None  # Last known object centroid (x, y, z) in meters
+    tracked_size_xy = None   # Last known object size in XY
+    frames_without_detection = 0  # Counter for frames without valid detection
+    max_frames_without_detection = 15  # Reset tracking after this many frames (~0.75s at 20fps)
+    tracking_distance_threshold = 0.05  # 5cm - max distance to consider same object
     
     # Key press debouncing
     last_key_time = {}
@@ -1023,6 +1034,17 @@ def main():
                 
                 avg_depth_m = np.mean(np.stack(tuple(frame_buffer)), axis=0)
 
+                # Compute per-frame intrinsics and optionally rotate the depth
+                # (must happen BEFORE visualization so the displayed image matches the rotation)
+                fx, fy, cx, cy = base_fx, base_fy, base_cx, base_cy
+                if args.depth_rotation and args.depth_rotation != 0:
+                    try:
+                        avg_depth_m, fx, fy, cx, cy = rotate_depth_and_adjust_calib(
+                            avg_depth_m, args.depth_rotation, base_fx, base_fy, base_cx, base_cy
+                        )
+                    except Exception as e:
+                        logging.warning(f"Depth rotation failed: {e}")
+
                 # ===== VISUALIZATION =====
                 if args.show:
                     try:
@@ -1044,16 +1066,6 @@ def main():
                         if args.debug:
                             logging.exception('Viz error')
                         vis_color = None
-
-                # Compute per-frame intrinsics and optionally rotate the depth
-                fx, fy, cx, cy = base_fx, base_fy, base_cx, base_cy
-                if args.depth_rotation and args.depth_rotation != 0:
-                    try:
-                        avg_depth_m, fx, fy, cx, cy = rotate_depth_and_adjust_calib(
-                            avg_depth_m, args.depth_rotation, base_fx, base_fy, base_cx, base_cy
-                        )
-                    except Exception as e:
-                        logging.warning(f"Depth rotation failed: {e}")
 
                 # ===== PROCESSING PIPELINE =====
                 
@@ -1077,51 +1089,165 @@ def main():
                     edge_count = np.sum(edges)
                     # logging.info(f"Step 2: Edge detection found {edge_count} edge pixels")
                 
-                # Step 3: Find seed point
+                # Step 3-4: Find seed points and region grow until valid object found
+                # Try multiple seeds if the first regions are too small/large
+                # Use tracking: prefer seeds near last known object position
                 valid_mask = (avg_depth_m > 0) & (~edges) & (~np.isinf(avg_depth_m))
-                
+                excluded_pixels = set()  # Pixels already tried in previous regions
+                max_seed_attempts = 5
+
                 if args.debug:
                     valid_count = np.sum(valid_mask)
                     # logging.info(f"Step 3: Valid mask has {valid_count} valid pixels")
-                
+
                 if not np.any(valid_mask):
                     ts = time.time()
                     print(f"{ts:.3f},,,,,,,")
                     pixels = []
+                    frames_without_detection += 1
+                    if frames_without_detection > max_frames_without_detection:
+                        tracked_centroid = None
+                        tracked_size_xy = None
                     continue
-                
-                masked_depth = np.where(valid_mask, avg_depth_m, np.inf)
-                seed_idx = np.unravel_index(np.argmin(masked_depth), avg_depth_m.shape)
-                
-                if args.debug:
-                    min_depth = avg_depth_m[seed_idx]
-                    # logging.info(f"Step 3: Seed point at {seed_idx}, depth={min_depth:.4f}m")
-                
-                # Step 4: Region growing
-                pixels = region_grow_until_edge(avg_depth_m, edges, seed_idx[0], seed_idx[1])
-                
-                # if args.debug:
-                    # logging.info(f"Step 4: Region growing found {len(pixels)} pixels")
-                
-                if len(pixels) == 0:
-                    ts = time.time()
-                    print(f"{ts:.3f},,,,,,,")
-                    continue
-                
-                # Step 5: Convert to 3D points
-                object_pts = []
+
+                object_pts = None
                 pixels_to_pts_map = {}
-                for (r, c) in pixels:
-                    if (r, c) in mapping:
-                        pixels_to_pts_map[len(object_pts)] = (r, c)
-                        object_pts.append(mapping[(r, c)])
-                
-                if len(object_pts) < 50:
+                pixels = []
+                obj_size_x = 0
+                obj_size_y = 0
+                obj_size_xy = 0
+                candidate_objects = []  # Store all valid candidates for tracking comparison
+
+                for seed_attempt in range(max_seed_attempts):
+                    # Create mask excluding already-tried regions
+                    current_valid = valid_mask.copy()
+                    for (r, c) in excluded_pixels:
+                        if 0 <= r < current_valid.shape[0] and 0 <= c < current_valid.shape[1]:
+                            current_valid[r, c] = False
+
+                    if not np.any(current_valid):
+                        # if args.debug:
+                        #     # logging.info(f"Seed attempt {seed_attempt + 1}: No more valid pixels")
+                        break
+
+                    # Find next seed: closest to camera (default) or closest to tracked object
+                    masked_depth = np.where(current_valid, avg_depth_m, np.inf)
+                    seed_idx = np.unravel_index(np.argmin(masked_depth), avg_depth_m.shape)
+
+                    if args.debug:
+                        min_depth = avg_depth_m[seed_idx]
+                        # logging.info(f"Seed attempt {seed_attempt + 1}: seed at {seed_idx}, depth={min_depth:.4f}m")
+
+                    # Region growing from this seed
+                    pixels_candidate = region_grow_until_edge(avg_depth_m, edges, seed_idx[0], seed_idx[1])
+
+                    if len(pixels_candidate) == 0:
+                        continue
+
+                    # Mark these pixels as excluded for next attempt
+                    excluded_pixels.update(pixels_candidate)
+
+                    # Convert to 3D points
+                    object_pts_list = []
+                    pixels_to_pts_map_candidate = {}
+                    for (r, c) in pixels_candidate:
+                        if (r, c) in mapping:
+                            pixels_to_pts_map_candidate[len(object_pts_list)] = (r, c)
+                            object_pts_list.append(mapping[(r, c)])
+
+                    if len(object_pts_list) < 50:
+                        # if args.debug:
+                        #     logging.info(f"Seed attempt {seed_attempt + 1}: only {len(object_pts_list)} pts < 50, trying next seed")
+                        continue
+
+                    object_pts_candidate = np.array(object_pts_list, dtype=np.float32)
+
+                    # Quick size check in XY plane before heavy processing
+                    obj_min_xy = np.min(object_pts_candidate[:, :2], axis=0)
+                    obj_max_xy = np.max(object_pts_candidate[:, :2], axis=0)
+                    obj_size_x_candidate = obj_max_xy[0] - obj_min_xy[0]
+                    obj_size_y_candidate = obj_max_xy[1] - obj_min_xy[1]
+                    obj_size_xy_candidate = max(obj_size_x_candidate, obj_size_y_candidate)
+
+                    if obj_size_xy_candidate < args.min_object_size_xy:
+                        # logging.info(f"Seed attempt {seed_attempt + 1}: object too small ({obj_size_xy_candidate*1000:.1f}mm < {args.min_object_size_xy*1000:.1f}mm), trying next seed")
+                        continue
+
+                    if obj_size_xy_candidate > args.max_object_size_xy:
+                        # logging.info(f"Seed attempt {seed_attempt + 1}: object too large ({obj_size_xy_candidate*1000:.1f}mm > {args.max_object_size_xy*1000:.1f}mm), trying next seed")
+                        continue
+
+                    # Valid object found - compute centroid
+                    centroid_candidate = np.mean(object_pts_candidate, axis=0)
+
+                    # Store as candidate
+                    candidate_objects.append({
+                        'object_pts': object_pts_candidate,
+                        'pixels': pixels_candidate,
+                        'pixels_to_pts_map': pixels_to_pts_map_candidate,
+                        'size_x': obj_size_x_candidate,
+                        'size_y': obj_size_y_candidate,
+                        'size_xy': obj_size_xy_candidate,
+                        'centroid': centroid_candidate,
+                        'seed_attempt': seed_attempt + 1
+                    })
+
+                    # if args.debug:
+                        # logging.info(f"Seed attempt {seed_attempt + 1}: VALID candidate, size_xy={obj_size_xy_candidate*1000:.1f}mm, {len(object_pts_candidate)} pts")
+
+                # Select best candidate based on tracking
+                if len(candidate_objects) > 0:
+                    if tracked_centroid is not None:
+                        # Find candidate closest to tracked position
+                        best_candidate = None
+                        best_distance = float('inf')
+                        for candidate in candidate_objects:
+                            dist = np.linalg.norm(candidate['centroid'] - tracked_centroid)
+                            if dist < best_distance:
+                                best_distance = dist
+                                best_candidate = candidate
+
+                        # Only use tracked object if within threshold
+                        if best_distance <= tracking_distance_threshold:
+                            object_pts = best_candidate['object_pts']
+                            pixels = best_candidate['pixels']
+                            pixels_to_pts_map = best_candidate['pixels_to_pts_map']
+                            obj_size_x = best_candidate['size_x']
+                            obj_size_y = best_candidate['size_y']
+                            obj_size_xy = best_candidate['size_xy']
+                            # logging.info(f"TRACKING: matched object at {best_distance*1000:.1f}mm from last position")
+                        else:
+                            # Tracked object lost, use closest to camera (first candidate)
+                            best_candidate = candidate_objects[0]
+                            object_pts = best_candidate['object_pts']
+                            pixels = best_candidate['pixels']
+                            pixels_to_pts_map = best_candidate['pixels_to_pts_map']
+                            obj_size_x = best_candidate['size_x']
+                            obj_size_y = best_candidate['size_y']
+                            obj_size_xy = best_candidate['size_xy']
+                            # logging.info(f"TRACKING: lost tracked object (dist={best_distance*1000:.1f}mm > {tracking_distance_threshold*1000:.1f}mm), switching to new object")
+                    else:
+                        # No tracking yet, use first (closest to camera)
+                        best_candidate = candidate_objects[0]
+                        object_pts = best_candidate['object_pts']
+                        pixels = best_candidate['pixels']
+                        pixels_to_pts_map = best_candidate['pixels_to_pts_map']
+                        obj_size_x = best_candidate['size_x']
+                        obj_size_y = best_candidate['size_y']
+                        obj_size_xy = best_candidate['size_xy']
+
+                # No valid object found after all attempts
+                if object_pts is None or len(pixels) == 0:
                     ts = time.time()
                     print(f"{ts:.3f},,,,,,,")
+                    frames_without_detection += 1
+                    if frames_without_detection > max_frames_without_detection:
+                        tracked_centroid = None
+                        tracked_size_xy = None
                     continue
-                
-                object_pts = np.array(object_pts, dtype=np.float32)
+
+                # Reset detection counter and update tracking
+                frames_without_detection = 0
                 initial_count = len(object_pts)
                 
                 # DEBUG: Save frame
@@ -1232,24 +1358,32 @@ def main():
                     logging.exception("Clustering failed")
                 
                 final_count = len(object_pts)
-                
+
                 # logging.info(f"After clustering: {final_count} points")
                 if final_count < 50:
                     ts = time.time()
                     print(f"{ts:.3f},,,,,,,")
                     logging.warning(f"REJECTED: only {final_count} points < 50")
                     continue
-                
+
                 # Step 8: Compute properties and distance features
+                # (Size filter already done in Step 3-4 multi-seed loop)
                 object_distances = np.sqrt(np.sum(object_pts**2, axis=1))
                 avg_distance = np.mean(object_distances)
                 min_obj_distance = np.min(object_distances)
                 max_obj_distance = np.max(object_distances)
-                
+
                 min_coords = np.min(object_pts, axis=0)
                 max_coords = np.max(object_pts, axis=0)
                 center = (min_coords + max_coords) / 2
                 size = max_coords - min_coords
+
+                # Update tracking with current centroid
+                tracked_centroid = np.mean(object_pts, axis=0)
+                tracked_size_xy = obj_size_xy
+
+                # Log object detection with size in XY plane (obj_size_x/y/xy computed in Step 3-4)
+                # logging.info(f"OBJECT DETECTED: size_x={obj_size_x*1000:.1f}mm, size_y={obj_size_y*1000:.1f}mm, size_xy_max={obj_size_xy*1000:.1f}mm, dist={avg_distance:.3f}m, pts={final_count}")
                 
                 # Compute distance features (for training)
                 hand_position = np.array([0.0, 0.0, 0.0])  # Camera/hand at origin
@@ -1428,6 +1562,10 @@ def main():
                             if recorder.is_recording:
                                 recorder.save_demonstration(success=True, notes="Manual save")
                                 logging.info("⏹ Stopped and saved recording")
+                                # Exit auto mode after saving
+                                if auto_mode:
+                                    auto_mode = False
+                                    logging.info("✓ AUTO MODE DISABLED - press 'p' to re-enable")
                             else:
                                 logging.warning("Not recording - press 'd' to start (manual mode)")
                     
