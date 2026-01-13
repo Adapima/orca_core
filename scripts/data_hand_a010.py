@@ -596,6 +596,116 @@ def rotate_depth_and_adjust_calib(depth: np.ndarray, angle: int, fx: float, fy: 
         return d, new_fx, new_fy, new_cx, new_cy
 
 
+def rotate_depth_arbitrary(depth: np.ndarray, angle: float, fx: float, fy: float, cx: float, cy: float):
+    """
+    Rotate depth image clockwise by an arbitrary angle (in degrees).
+
+    Uses cv2.warpAffine for smooth interpolation. For 90° multiples, prefer
+    rotate_depth_and_adjust_calib() which is faster and lossless.
+
+    Note: Intrinsics (fx, fy) remain approximately valid for small rotations.
+    For large rotations, the principal point (cx, cy) is adjusted to the new center.
+
+    Returns: rotated_depth, new_fx, new_fy, new_cx, new_cy
+    """
+    if angle == 0:
+        return depth, fx, fy, cx, cy
+
+    H, W = depth.shape
+    center = (W / 2, H / 2)
+
+    # Rotation matrix (negative angle because cv2 rotates counter-clockwise)
+    M = cv2.getRotationMatrix2D(center, -angle, 1.0)
+
+    # Compute new bounding box size to avoid clipping
+    cos_a = np.abs(M[0, 0])
+    sin_a = np.abs(M[0, 1])
+    new_W = int(H * sin_a + W * cos_a)
+    new_H = int(H * cos_a + W * sin_a)
+
+    # Adjust the rotation matrix for the new image size
+    M[0, 2] += (new_W - W) / 2
+    M[1, 2] += (new_H - H) / 2
+
+    # Apply rotation with bilinear interpolation, fill invalid areas with 0
+    rotated = cv2.warpAffine(depth, M, (new_W, new_H),
+                              flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT,
+                              borderValue=0)
+
+    # Update principal point to new center
+    new_cx = new_W / 2
+    new_cy = new_H / 2
+
+    # For small rotations, fx/fy remain approximately correct
+    # For larger rotations, this is an approximation
+    new_fx = fx
+    new_fy = fy
+
+    return rotated, new_fx, new_fy, new_cx, new_cy
+
+
+def transform_pixels_between_rotations(pixels: list, from_angle: float, to_angle: float,
+                                        from_shape: tuple, to_shape: tuple) -> list:
+    """
+    Transform pixel coordinates from one rotation to another.
+
+    pixels: list of (row, col) tuples in the 'from' rotation frame
+    from_angle: the rotation angle (degrees) of the source frame
+    to_angle: the rotation angle (degrees) of the target frame
+    from_shape: (H, W) of the source rotated image
+    to_shape: (H, W) of the target rotated image
+
+    Returns: list of (row, col) tuples in the 'to' rotation frame
+    """
+    if from_angle == to_angle:
+        return pixels
+
+    # Compute the relative rotation needed: from -> original -> to
+    # We need to reverse from_angle to get to original, then apply to_angle
+    relative_angle = to_angle - from_angle
+
+    from_H, from_W = from_shape
+    to_H, to_W = to_shape
+
+    # Center of source image
+    from_cx = from_W / 2
+    from_cy = from_H / 2
+
+    # Center of target image
+    to_cx = to_W / 2
+    to_cy = to_H / 2
+
+    # Rotation matrix for the relative angle (clockwise, so negative for cv2 convention)
+    angle_rad = np.radians(-relative_angle)
+    cos_a = np.cos(angle_rad)
+    sin_a = np.sin(angle_rad)
+
+    transformed = []
+    for (r, c) in pixels:
+        # Translate to center of source
+        x = c - from_cx
+        y = r - from_cy
+
+        # Rotate
+        x_rot = x * cos_a - y * sin_a
+        y_rot = x * sin_a + y * cos_a
+
+        # Translate to target center
+        new_c = x_rot + to_cx
+        new_r = y_rot + to_cy
+
+        # Round to integer pixel coordinates
+        new_r = int(round(new_r))
+        new_c = int(round(new_c))
+
+        # Only keep if within bounds
+        if 0 <= new_r < to_H and 0 <= new_c < to_W:
+            transformed.append((new_r, new_c))
+
+    return transformed
+
+
 
 
 def send_at_commands(port, cmds, baud=921600, timeout=0.2):
@@ -698,6 +808,136 @@ def robot_control_worker(command_queue, position_queue, stop_event, ready_event,
             pass
 
 
+def find_object_candidates(depth_m: np.ndarray, fx: float, fy: float, cx: float, cy: float,
+                           min_object_size_xy: float, max_object_size_xy: float,
+                           exclude_corner: str, exclude_corner_fraction: float,
+                           max_seed_attempts: int = 5, debug: bool = False) -> list:
+    """
+    Find object candidates in a depth image using edge detection and region growing.
+
+    Returns a list of candidate dictionaries, each containing:
+        - object_pts: Nx3 array of 3D points
+        - pixels: list of (r, c) pixel coordinates
+        - pixels_to_pts_map: dict mapping point index to pixel
+        - size_x, size_y, size_xy: object dimensions in meters
+        - centroid: 3D centroid of the object
+        - seed_attempt: which seed attempt found this object
+    """
+    from tof_processing import sobel_edges_from_depth, region_grow_until_edge, build_pointcloud_from_depth
+
+    # Build point cloud
+    pts, mapping = build_pointcloud_from_depth(depth_m, fx, fy, cx, cy)
+
+    if len(pts) == 0:
+        return []
+
+    # Edge detection
+    edges = sobel_edges_from_depth(depth_m, edge_threshold=0.06)
+
+    # Valid mask for seeding
+    valid_mask = (depth_m > 0) & (~edges) & (~np.isinf(depth_m))
+
+    if not np.any(valid_mask):
+        return []
+
+    excluded_pixels = set()
+    candidate_objects = []
+    h_frame, w_frame = depth_m.shape
+
+    for seed_attempt in range(max_seed_attempts):
+        # Create mask excluding already-tried regions
+        current_valid = valid_mask.copy()
+        for (r, c) in excluded_pixels:
+            if 0 <= r < current_valid.shape[0] and 0 <= c < current_valid.shape[1]:
+                current_valid[r, c] = False
+
+        if not np.any(current_valid):
+            break
+
+        # Find next seed: closest to camera
+        masked_depth = np.where(current_valid, depth_m, np.inf)
+        seed_idx = np.unravel_index(np.argmin(masked_depth), depth_m.shape)
+
+        # Region growing from this seed
+        pixels_candidate = region_grow_until_edge(depth_m, edges, seed_idx[0], seed_idx[1])
+
+        if len(pixels_candidate) == 0:
+            continue
+
+        # Mark these pixels as excluded for next attempt
+        excluded_pixels.update(pixels_candidate)
+
+        # Convert to 3D points
+        object_pts_list = []
+        pixels_to_pts_map_candidate = {}
+        for (r, c) in pixels_candidate:
+            if (r, c) in mapping:
+                pixels_to_pts_map_candidate[len(object_pts_list)] = (r, c)
+                object_pts_list.append(mapping[(r, c)])
+
+        if len(object_pts_list) < 50:
+            continue
+
+        object_pts_candidate = np.array(object_pts_list, dtype=np.float32)
+
+        # Quick size check in XY plane
+        obj_min_xy = np.min(object_pts_candidate[:, :2], axis=0)
+        obj_max_xy = np.max(object_pts_candidate[:, :2], axis=0)
+        obj_size_x_candidate = obj_max_xy[0] - obj_min_xy[0]
+        obj_size_y_candidate = obj_max_xy[1] - obj_min_xy[1]
+        obj_size_xy_candidate = max(obj_size_x_candidate, obj_size_y_candidate)
+
+        if obj_size_xy_candidate < min_object_size_xy:
+            continue
+
+        if obj_size_xy_candidate > max_object_size_xy:
+            continue
+
+        # Compute centroid
+        centroid_candidate = np.mean(object_pts_candidate, axis=0)
+
+        # Compute pixel centroid for corner exclusion check
+        pixel_rows = [r for (r, c) in pixels_candidate]
+        pixel_cols = [c for (r, c) in pixels_candidate]
+        pixel_centroid_r = np.mean(pixel_rows)
+        pixel_centroid_c = np.mean(pixel_cols)
+
+        # Check if object centroid is in excluded corner
+        exclude_frac = exclude_corner_fraction
+        in_excluded_corner = False
+
+        if exclude_corner != 'none':
+            if exclude_corner == 'bottom-left':
+                in_excluded_corner = (pixel_centroid_r > h_frame * (1 - exclude_frac) and
+                                      pixel_centroid_c < w_frame * exclude_frac)
+            elif exclude_corner == 'bottom-right':
+                in_excluded_corner = (pixel_centroid_r > h_frame * (1 - exclude_frac) and
+                                      pixel_centroid_c > w_frame * (1 - exclude_frac))
+            elif exclude_corner == 'top-left':
+                in_excluded_corner = (pixel_centroid_r < h_frame * exclude_frac and
+                                      pixel_centroid_c < w_frame * exclude_frac)
+            elif exclude_corner == 'top-right':
+                in_excluded_corner = (pixel_centroid_r < h_frame * exclude_frac and
+                                      pixel_centroid_c > w_frame * (1 - exclude_frac))
+
+        if in_excluded_corner:
+            continue
+
+        # Store as candidate
+        candidate_objects.append({
+            'object_pts': object_pts_candidate,
+            'pixels': pixels_candidate,
+            'pixels_to_pts_map': pixels_to_pts_map_candidate,
+            'size_x': obj_size_x_candidate,
+            'size_y': obj_size_y_candidate,
+            'size_xy': obj_size_xy_candidate,
+            'centroid': centroid_candidate,
+            'seed_attempt': seed_attempt + 1
+        })
+
+    return candidate_objects
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', default='/dev/ttyUSB0')
@@ -724,13 +964,21 @@ def main():
     # Optional: allow depth rotation per-frame; keep visualization sizing simple
     parser.add_argument('--depth-rotation', type=int, default=0, choices=[0,90,180,270],
                         help='Rotate depth image (0/90/180/270 degrees clockwise) and adjust fx,fy,cx,cy')
-    parser.add_argument('--auto-distance-threshold', type=float, default=0.195,
-                        help='Distance threshold in meters for auto-recording (default: 0.195m)')
-    parser.add_argument('--min-object-size-xy', type=float, default=0.040,
-                        help='Minimum object size in XY plane in meters (default: 0.04m = 4cm)')
+    parser.add_argument('--depth-rotation-secondary', type=float, default=50,
+                        help='Secondary rotation angle (any degree) for dual-angle object search. (50 for small cup)'
+                             'When set, searches at both primary and secondary angles.')
+    parser.add_argument('--auto-distance-threshold', type=float, default=0.185,
+                        help='Distance threshold in meters for auto-recording (default: 0.185m)')
+    parser.add_argument('--min-object-size-xy', type=float, default=0.015,
+                        help='Minimum object size in XY plane in meters (default: 0.015m = 1.5cm)')
     parser.add_argument('--max-object-size-xy', type=float, default=0.25,
                         help='Maximum object size in XY plane in meters (default: 0.25m = 25cm)')
-    
+    parser.add_argument('--exclude-corner', type=str, default='bottom-left',
+                        choices=['none', 'bottom-left', 'bottom-right', 'top-left', 'top-right'],
+                        help='Exclude objects with centroid in this corner (default: bottom-left)')
+    parser.add_argument('--exclude-corner-fraction', type=float, default=0.45,
+                        help='Fraction of frame to exclude in each dimension (default: 0.25 = 25%%)')
+
     args = parser.parse_args()
     # Defaults for visualization window size (keep this script simple)
     viz_width = 1280
@@ -944,6 +1192,9 @@ def main():
     vis_color = None
     edges = None
     pixels = []
+    overlay_valid = True  # Whether detected object's pixels match displayed rotation
+    selected_rotation = args.depth_rotation  # Which rotation the selected object came from
+    secondary_depth_shape = None  # Shape of secondary rotated depth (for pixel transformation)
     
     # Debug frame capture
     capture_next_frame = False
@@ -1068,173 +1319,135 @@ def main():
                         vis_color = None
 
                 # ===== PROCESSING PIPELINE =====
-                
-                # Step 1: Build point cloud
-                pts, mapping = build_pointcloud_from_depth(avg_depth_m, fx, fy, cx, cy)
-                
-                # if args.debug:
-                    # logging.info(f"Step 1: Built point cloud with {len(pts)} points")
-                
-                if len(pts) == 0:
-                    ts = time.time()
-                    print(f"{ts:.3f},,,,,,,")
-                    pixels = []
-                    edges = None
-                    continue
-                
-                # Step 2: Edge detection
+                # ===== DUAL-ANGLE OBJECT SEARCH =====
+                # Search for objects at primary rotation and optionally at secondary rotation
+
+                candidate_objects = []
+                edges = None  # Will be set by primary rotation for visualization
+
+                # --- Primary rotation search ---
+                primary_depth_shape = avg_depth_m.shape
+                candidates_primary = find_object_candidates(
+                    avg_depth_m, fx, fy, cx, cy,
+                    args.min_object_size_xy, args.max_object_size_xy,
+                    args.exclude_corner, args.exclude_corner_fraction,
+                    max_seed_attempts=5, debug=args.debug
+                )
+                # Tag candidates with rotation angle and shape
+                for c in candidates_primary:
+                    c['rotation_angle'] = args.depth_rotation
+                    c['depth_shape'] = primary_depth_shape
+                candidate_objects.extend(candidates_primary)
+
+                # Get edges from primary rotation for visualization
                 edges = sobel_edges_from_depth(avg_depth_m, edge_threshold=0.06)
-                
-                if args.debug:
-                    edge_count = np.sum(edges)
-                    # logging.info(f"Step 2: Edge detection found {edge_count} edge pixels")
-                
-                # Step 3-4: Find seed points and region grow until valid object found
-                # Try multiple seeds if the first regions are too small/large
-                # Use tracking: prefer seeds near last known object position
-                valid_mask = (avg_depth_m > 0) & (~edges) & (~np.isinf(avg_depth_m))
-                excluded_pixels = set()  # Pixels already tried in previous regions
-                max_seed_attempts = 5
 
-                if args.debug:
-                    valid_count = np.sum(valid_mask)
-                    # logging.info(f"Step 3: Valid mask has {valid_count} valid pixels")
+                # --- Secondary rotation search (if enabled) ---
+                if args.depth_rotation_secondary is not None:
+                    try:
+                        # Get unrotated depth for secondary rotation
+                        # We need to start from the averaged (but not rotated) depth
+                        avg_depth_unrotated = np.mean(np.stack(tuple(frame_buffer)), axis=0)
 
-                if not np.any(valid_mask):
-                    ts = time.time()
-                    print(f"{ts:.3f},,,,,,,")
-                    pixels = []
-                    frames_without_detection += 1
-                    if frames_without_detection > max_frames_without_detection:
-                        tracked_centroid = None
-                        tracked_size_xy = None
-                    continue
+                        # Apply secondary rotation
+                        if args.depth_rotation_secondary in (0, 90, 180, 270):
+                            # Use fast 90-degree rotation
+                            depth_secondary, fx2, fy2, cx2, cy2 = rotate_depth_and_adjust_calib(
+                                avg_depth_unrotated, int(args.depth_rotation_secondary),
+                                base_fx, base_fy, base_cx, base_cy
+                            )
+                        else:
+                            # Use arbitrary angle rotation
+                            depth_secondary, fx2, fy2, cx2, cy2 = rotate_depth_arbitrary(
+                                avg_depth_unrotated, args.depth_rotation_secondary,
+                                base_fx, base_fy, base_cx, base_cy
+                            )
 
+                        # Store secondary depth shape for pixel transformation
+                        secondary_depth_shape = depth_secondary.shape
+
+                        # Search for candidates in secondary rotation
+                        candidates_secondary = find_object_candidates(
+                            depth_secondary, fx2, fy2, cx2, cy2,
+                            args.min_object_size_xy, args.max_object_size_xy,
+                            args.exclude_corner, args.exclude_corner_fraction,
+                            max_seed_attempts=5, debug=args.debug
+                        )
+                        # Tag with rotation angle and shape for pixel transformation
+                        for c in candidates_secondary:
+                            c['rotation_angle'] = args.depth_rotation_secondary
+                            c['depth_shape'] = secondary_depth_shape
+                        candidate_objects.extend(candidates_secondary)
+
+                        if args.debug and len(candidates_secondary) > 0:
+                            logging.info(f"Secondary rotation ({args.depth_rotation_secondary}°): found {len(candidates_secondary)} candidates")
+
+                    except Exception as e:
+                        if args.debug:
+                            logging.warning(f"Secondary rotation search failed: {e}")
+
+                # --- Select best candidate ---
                 object_pts = None
                 pixels_to_pts_map = {}
                 pixels = []
                 obj_size_x = 0
                 obj_size_y = 0
                 obj_size_xy = 0
-                candidate_objects = []  # Store all valid candidates for tracking comparison
 
-                for seed_attempt in range(max_seed_attempts):
-                    # Create mask excluding already-tried regions
-                    current_valid = valid_mask.copy()
-                    for (r, c) in excluded_pixels:
-                        if 0 <= r < current_valid.shape[0] and 0 <= c < current_valid.shape[1]:
-                            current_valid[r, c] = False
-
-                    if not np.any(current_valid):
-                        # if args.debug:
-                        #     # logging.info(f"Seed attempt {seed_attempt + 1}: No more valid pixels")
-                        break
-
-                    # Find next seed: closest to camera (default) or closest to tracked object
-                    masked_depth = np.where(current_valid, avg_depth_m, np.inf)
-                    seed_idx = np.unravel_index(np.argmin(masked_depth), avg_depth_m.shape)
-
-                    if args.debug:
-                        min_depth = avg_depth_m[seed_idx]
-                        # logging.info(f"Seed attempt {seed_attempt + 1}: seed at {seed_idx}, depth={min_depth:.4f}m")
-
-                    # Region growing from this seed
-                    pixels_candidate = region_grow_until_edge(avg_depth_m, edges, seed_idx[0], seed_idx[1])
-
-                    if len(pixels_candidate) == 0:
-                        continue
-
-                    # Mark these pixels as excluded for next attempt
-                    excluded_pixels.update(pixels_candidate)
-
-                    # Convert to 3D points
-                    object_pts_list = []
-                    pixels_to_pts_map_candidate = {}
-                    for (r, c) in pixels_candidate:
-                        if (r, c) in mapping:
-                            pixels_to_pts_map_candidate[len(object_pts_list)] = (r, c)
-                            object_pts_list.append(mapping[(r, c)])
-
-                    if len(object_pts_list) < 50:
-                        # if args.debug:
-                        #     logging.info(f"Seed attempt {seed_attempt + 1}: only {len(object_pts_list)} pts < 50, trying next seed")
-                        continue
-
-                    object_pts_candidate = np.array(object_pts_list, dtype=np.float32)
-
-                    # Quick size check in XY plane before heavy processing
-                    obj_min_xy = np.min(object_pts_candidate[:, :2], axis=0)
-                    obj_max_xy = np.max(object_pts_candidate[:, :2], axis=0)
-                    obj_size_x_candidate = obj_max_xy[0] - obj_min_xy[0]
-                    obj_size_y_candidate = obj_max_xy[1] - obj_min_xy[1]
-                    obj_size_xy_candidate = max(obj_size_x_candidate, obj_size_y_candidate)
-
-                    if obj_size_xy_candidate < args.min_object_size_xy:
-                        # logging.info(f"Seed attempt {seed_attempt + 1}: object too small ({obj_size_xy_candidate*1000:.1f}mm < {args.min_object_size_xy*1000:.1f}mm), trying next seed")
-                        continue
-
-                    if obj_size_xy_candidate > args.max_object_size_xy:
-                        # logging.info(f"Seed attempt {seed_attempt + 1}: object too large ({obj_size_xy_candidate*1000:.1f}mm > {args.max_object_size_xy*1000:.1f}mm), trying next seed")
-                        continue
-
-                    # Valid object found - compute centroid
-                    centroid_candidate = np.mean(object_pts_candidate, axis=0)
-
-                    # Store as candidate
-                    candidate_objects.append({
-                        'object_pts': object_pts_candidate,
-                        'pixels': pixels_candidate,
-                        'pixels_to_pts_map': pixels_to_pts_map_candidate,
-                        'size_x': obj_size_x_candidate,
-                        'size_y': obj_size_y_candidate,
-                        'size_xy': obj_size_xy_candidate,
-                        'centroid': centroid_candidate,
-                        'seed_attempt': seed_attempt + 1
-                    })
-
-                    # if args.debug:
-                        # logging.info(f"Seed attempt {seed_attempt + 1}: VALID candidate, size_xy={obj_size_xy_candidate*1000:.1f}mm, {len(object_pts_candidate)} pts")
+                if len(candidate_objects) == 0:
+                    ts = time.time()
+                    print(f"{ts:.3f},,,,,,,")
+                    frames_without_detection += 1
+                    if frames_without_detection > max_frames_without_detection:
+                        tracked_centroid = None
+                        tracked_size_xy = None
+                    continue
 
                 # Select best candidate based on tracking
-                if len(candidate_objects) > 0:
-                    if tracked_centroid is not None:
-                        # Find candidate closest to tracked position
-                        best_candidate = None
-                        best_distance = float('inf')
-                        for candidate in candidate_objects:
-                            dist = np.linalg.norm(candidate['centroid'] - tracked_centroid)
-                            if dist < best_distance:
-                                best_distance = dist
-                                best_candidate = candidate
+                if tracked_centroid is not None:
+                    # Find candidate closest to tracked position
+                    best_candidate = None
+                    best_distance = float('inf')
+                    for candidate in candidate_objects:
+                        dist = np.linalg.norm(candidate['centroid'] - tracked_centroid)
+                        if dist < best_distance:
+                            best_distance = dist
+                            best_candidate = candidate
 
-                        # Only use tracked object if within threshold
-                        if best_distance <= tracking_distance_threshold:
-                            object_pts = best_candidate['object_pts']
-                            pixels = best_candidate['pixels']
-                            pixels_to_pts_map = best_candidate['pixels_to_pts_map']
-                            obj_size_x = best_candidate['size_x']
-                            obj_size_y = best_candidate['size_y']
-                            obj_size_xy = best_candidate['size_xy']
-                            # logging.info(f"TRACKING: matched object at {best_distance*1000:.1f}mm from last position")
-                        else:
-                            # Tracked object lost, use closest to camera (first candidate)
-                            best_candidate = candidate_objects[0]
-                            object_pts = best_candidate['object_pts']
-                            pixels = best_candidate['pixels']
-                            pixels_to_pts_map = best_candidate['pixels_to_pts_map']
-                            obj_size_x = best_candidate['size_x']
-                            obj_size_y = best_candidate['size_y']
-                            obj_size_xy = best_candidate['size_xy']
-                            # logging.info(f"TRACKING: lost tracked object (dist={best_distance*1000:.1f}mm > {tracking_distance_threshold*1000:.1f}mm), switching to new object")
-                    else:
-                        # No tracking yet, use first (closest to camera)
-                        best_candidate = candidate_objects[0]
+                    # Only use tracked object if within threshold
+                    if best_distance <= tracking_distance_threshold:
                         object_pts = best_candidate['object_pts']
                         pixels = best_candidate['pixels']
                         pixels_to_pts_map = best_candidate['pixels_to_pts_map']
                         obj_size_x = best_candidate['size_x']
                         obj_size_y = best_candidate['size_y']
                         obj_size_xy = best_candidate['size_xy']
+                    else:
+                        # Tracked object lost, use candidate with most points (likely best detection)
+                        best_candidate = max(candidate_objects, key=lambda c: len(c['object_pts']))
+                        object_pts = best_candidate['object_pts']
+                        pixels = best_candidate['pixels']
+                        pixels_to_pts_map = best_candidate['pixels_to_pts_map']
+                        obj_size_x = best_candidate['size_x']
+                        obj_size_y = best_candidate['size_y']
+                        obj_size_xy = best_candidate['size_xy']
+                else:
+                    # No tracking yet, use candidate with most points
+                    best_candidate = max(candidate_objects, key=lambda c: len(c['object_pts']))
+                    object_pts = best_candidate['object_pts']
+                    pixels = best_candidate['pixels']
+                    pixels_to_pts_map = best_candidate['pixels_to_pts_map']
+                    obj_size_x = best_candidate['size_x']
+                    obj_size_y = best_candidate['size_y']
+                    obj_size_xy = best_candidate['size_xy']
+
+                # Track which rotation the selected candidate came from
+                selected_rotation = best_candidate.get('rotation_angle', args.depth_rotation)
+                # Check if overlay pixels are valid for the displayed image
+                overlay_valid = (selected_rotation == args.depth_rotation)
+
+                if args.debug and 'rotation_angle' in best_candidate:
+                    logging.info(f"Selected object from {best_candidate['rotation_angle']}° rotation, {len(object_pts)} pts, overlay_valid={overlay_valid}")
 
                 # No valid object found after all attempts
                 if object_pts is None or len(pixels) == 0:
@@ -1360,10 +1573,10 @@ def main():
                 final_count = len(object_pts)
 
                 # logging.info(f"After clustering: {final_count} points")
-                if final_count < 50:
+                if final_count < 30:
                     ts = time.time()
                     print(f"{ts:.3f},,,,,,,")
-                    logging.warning(f"REJECTED: only {final_count} points < 50")
+                    logging.warning(f"REJECTED: only {final_count} points < 30")
                     continue
 
                 # Step 8: Compute properties and distance features
@@ -1460,14 +1673,41 @@ def main():
                 # Add object overlay to visualization
             if args.show and vis_color is not None:
                 try:
-                    if len(pixels_to_pts_map) > 0:
+                    # Only draw overlay if the detected object's pixels match the displayed rotation
+                    if len(pixels_to_pts_map) > 0 and overlay_valid:
+                        # Green overlay for primary rotation objects
                         mask = np.zeros((vis_color.shape[0], vis_color.shape[1]), dtype=np.uint8)
                         for (r, c) in pixels_to_pts_map.values():
                             if 0 <= r < mask.shape[0] and 0 <= c < mask.shape[1]:
                                 mask[r, c] = 255
-                        vis_color = cv2.addWeighted(vis_color, 0.7, 
-                                                   np.stack([np.zeros_like(mask), mask, np.zeros_like(mask)], axis=2), 
+                        vis_color = cv2.addWeighted(vis_color, 0.7,
+                                                   np.stack([np.zeros_like(mask), mask, np.zeros_like(mask)], axis=2),
                                                    0.3, 0)
+                    elif len(pixels_to_pts_map) > 0 and not overlay_valid:
+                        # Yellow overlay for secondary rotation objects
+                        # Transform pixels from secondary rotation back to primary rotation
+                        secondary_pixels = list(pixels_to_pts_map.values())
+                        from_shape = best_candidate.get('depth_shape', primary_depth_shape)
+                        transformed_pixels = transform_pixels_between_rotations(
+                            secondary_pixels,
+                            selected_rotation,  # from secondary angle
+                            args.depth_rotation,  # to primary angle
+                            from_shape,
+                            primary_depth_shape
+                        )
+
+                        if len(transformed_pixels) > 0:
+                            mask = np.zeros((vis_color.shape[0], vis_color.shape[1]), dtype=np.uint8)
+                            for (r, c) in transformed_pixels:
+                                if 0 <= r < mask.shape[0] and 0 <= c < mask.shape[1]:
+                                    mask[r, c] = 255
+                            # Yellow = Green + Red (BGR: 0, 255, 255)
+                            vis_color = cv2.addWeighted(vis_color, 0.7,
+                                                       np.stack([np.zeros_like(mask), mask, mask], axis=2),
+                                                       0.3, 0)
+                        # Also show rotation indicator text
+                        cv2.putText(vis_color, f"@ {selected_rotation:.0f}deg",
+                                   (2, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
 
                     # Draw info
                     # cv2.putText(vis_color, f"dist={avg_distance:.3f}m pts={final_count}", 

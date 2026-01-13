@@ -111,7 +111,7 @@ joint_roms:
   pinky_pip: [-55, 107]
 
 neutral_position:
-  thumb_mcp: -33
+  thumb_mcp: -20
   thumb_abd: 20
   thumb_pip: 33
   thumb_dip: 50
